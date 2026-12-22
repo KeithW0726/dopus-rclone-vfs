@@ -52,7 +52,13 @@ int wmain(int argc, wchar_t** argv) {
     const std::string preamble = "------DOpusRcloneBoundaryXYZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test-upload.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n";
     const std::string epilogue = "\r\n------DOpusRcloneBoundaryXYZ--\r\n";
     if (ok) ok = WriteChunk(req, preamble.data(), (DWORD)preamble.size());
-    if (ok && !data.empty()) ok = WriteChunk(req, data.data(), (DWORD)data.size());
+    if (ok) {
+        for (size_t i = 0; i < data.size(); i += 8192) {
+            size_t n = data.size() - i;
+            if (n > 8192) n = 8192;
+            if (!WriteChunk(req, data.data() + i, (DWORD)n)) { ok = false; break; }
+        }
+    }
     if (ok) ok = WriteChunk(req, epilogue.data(), (DWORD)epilogue.size());
     DWORD bw = 0;
     if (ok) ok = WinHttpWriteData(req, "0\r\n\r\n", 5, &bw) != 0;

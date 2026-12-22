@@ -28,7 +28,9 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dest -Force | Out-Null
-          [IO.File]::WriteAllBytes("$PWD\test.bin", [byte[]](1..200 | ForEach-Object { Get-Random -Maximum 256 }))
+          $bytes = New-Object byte[] 9570000
+          [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+          [IO.File]::WriteAllBytes("$PWD\test.bin", $bytes)
           $p = Start-Process -FilePath "$PWD\rclone.exe" -ArgumentList 'rcd','--rc-addr','127.0.0.1:5572','--rc-user','opus','--rc-pass','test' -PassThru
           $p.Id | Set-Content rclone.pid
           Start-Sleep -Seconds 3

@@ -1,6 +1,8 @@
 name: WinHTTP upload test
 
 on:
+  push:
+    branches: [test/winhttp-chunked]
   workflow_dispatch:
 
 jobs:

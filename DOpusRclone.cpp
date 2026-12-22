@@ -31,7 +31,8 @@ struct VFS_FILE_CONTEXT {
     std::wstring targetFs;
     std::wstring targetRemote;
 
-    HINTERNET hHttpRequest; 
+    HINTERNET hHttpRequest;
+    bool writeFailed;
 
     HANDLE hReadPipe;
     HANDLE hProcess;
@@ -39,7 +40,7 @@ struct VFS_FILE_CONTEXT {
     uint64_t streamPos;
     uint64_t fileSize;
 
-    VFS_FILE_CONTEXT() : isWrite(false), hHttpRequest(NULL), hReadPipe(NULL), hProcess(NULL), seekPos(0), streamPos(0), fileSize(0) {}
+    VFS_FILE_CONTEXT() : isWrite(false), hHttpRequest(NULL), writeFailed(false), hReadPipe(NULL), hProcess(NULL), seekPos(0), streamPos(0), fileSize(0) {}
 
     ~VFS_FILE_CONTEXT() {
         if (hHttpRequest) WinHttpCloseHandle(hHttpRequest);
@@ -102,6 +103,17 @@ void NormalizePath(std::wstring& path) {
         path.erase(pos, 1);
     }
     while (path.length() > 9 && path.back() == L'/') path.pop_back();
+}
+
+bool WriteHttpChunk(HINTERNET hRequest, const void* data, DWORD size) {
+    char chunkHeader[32];
+    sprintf_s(chunkHeader, "%X\r\n", size);
+    DWORD bytesWritten = 0;
+
+    if (!WinHttpWriteData(hRequest, chunkHeader, (DWORD)strlen(chunkHeader), &bytesWritten)) return false;
+    if (size > 0 && !WinHttpWriteData(hRequest, const_cast<void*>(data), size, &bytesWritten)) return false;
+    if (!WinHttpWriteData(hRequest, "\r\n", 2, &bytesWritten)) return false;
+    return true;
 }
 
 bool ParseRclonePath(std::wstring fullPath, std::wstring& fs, std::wstring& remote) {
@@ -218,7 +230,8 @@ extern "C" __declspec(dllexport) BOOL VFS_IdentifyW(LPVFSPLUGININFOW lpVFSInfo) 
     lpVFSInfo->idPlugin = GUIDPlugin_Rclone;
     lpVFSInfo->dwFlags = VFSF_CANCONFIGURE;
     
-    lpVFSInfo->dwCapabilities = VFSCAPABILITY_MOVEBYRENAME | VFSCAPABILITY_CASESENSITIVE | VFSCAPABILITY_RANDOMSEEK; 
+    lpVFSInfo->dwCapabilities = VFSCAPABILITY_MOVEBYRENAME | VFSCAPABILITY_CASESENSITIVE | VFSCAPABILITY_RANDOMSEEK |
+                                VFSCAPABILITY_LETMEDOPARENTS | VFSCAPABILITY_POSTCOPYREREAD;
     lpVFSInfo->dwOpusVerMajor = 9;
     lpVFSInfo->dwOpusVerMinor = 0;
 
@@ -236,10 +249,14 @@ extern "C" __declspec(dllexport) BOOL VFS_PropGetW(HANDLE hData, vfsProperty pro
     switch (propId) {
         case VFSPROP_FUNCAVAILABILITY: {
             unsigned __int64* pAvail = (unsigned __int64*)lpPropData;
-            *pAvail = VFSFUNCAVAIL_COPY | VFSFUNCAVAIL_MOVE | VFSFUNCAVAIL_DELETE | 
-                      VFSFUNCAVAIL_MAKEDIR | VFSFUNCAVAIL_RENAME | VFSFUNCAVAIL_PROPERTIES |
-                      VFSFUNCAVAIL_SETATTR | VFSFUNCAVAIL_SETTIME | VFSFUNCAVAIL_SETCOMMENT |
-                      VFSFUNCAVAIL_CLIPCOPY | VFSFUNCAVAIL_CLIPCUT | VFSFUNCAVAIL_CLIPPASTE;
+            unsigned __int64 supported = VFSFUNCAVAIL_COPY | VFSFUNCAVAIL_MOVE | VFSFUNCAVAIL_DELETE |
+                                         VFSFUNCAVAIL_MAKEDIR | VFSFUNCAVAIL_RENAME | VFSFUNCAVAIL_PROPERTIES |
+                                         VFSFUNCAVAIL_SETATTR | VFSFUNCAVAIL_SETTIME | VFSFUNCAVAIL_SETCOMMENT |
+                                         VFSFUNCAVAIL_CLIPCOPY | VFSFUNCAVAIL_CLIPCUT | VFSFUNCAVAIL_CLIPPASTE |
+                                         VFSFUNCAVAIL_VIEWLARGEICONS | VFSFUNCAVAIL_VIEWSMALLICONS |
+                                         VFSFUNCAVAIL_VIEWLIST | VFSFUNCAVAIL_VIEWDETAILS |
+                                         VFSFUNCAVAIL_VIEWTHUMBNAIL | VFSFUNCAVAIL_VIEWTILE;
+            *pAvail &= supported;
             return TRUE;
         }
         case VFSPROP_GETVALIDACTIONS: {
@@ -381,7 +398,9 @@ extern "C" __declspec(dllexport) BOOL VFS_ReadDirectoryW(HANDLE hData, LPVFSFUNC
     if (!lpRDD) return FALSE;
     if (lpRDD->vfsReadOp == VFSREAD_FREEDIRCLOSE || lpRDD->vfsReadOp == VFSREAD_FREEDIR) return TRUE;
 
-    if (lpRDD->vfsReadOp == VFSREAD_CHANGEDIR || lpRDD->vfsReadOp == VFSREAD_NORMAL || lpRDD->vfsReadOp == VFSREAD_REFRESH) {
+    if (lpRDD->vfsReadOp == VFSREAD_CHANGEDIR || lpRDD->vfsReadOp == VFSREAD_NORMAL || lpRDD->vfsReadOp == VFSREAD_REFRESH ||
+        lpRDD->vfsReadOp == VFSREAD_PARENT || lpRDD->vfsReadOp == VFSREAD_ROOT ||
+        lpRDD->vfsReadOp == VFSREAD_BACK || lpRDD->vfsReadOp == VFSREAD_FORWARD) {
         std::wstring fs, remote;
         if (!ParseRclonePath(lpRDD->lpszPath, fs, remote)) {
             SetLastError(ERROR_PATH_NOT_FOUND);
@@ -483,30 +502,29 @@ extern "C" __declspec(dllexport) HANDLE VFS_CreateFileW(HANDLE hData, LPVFSFUNCD
         std::string urlPath = "/operations/uploadfile?fs=" + UrlEncode(WideToUtf8(fs)) + "&remote=" + UrlEncode(WideToUtf8(uploadDir));
         std::wstring wUrlPath = Utf8ToWide(urlPath);
 
-        ctx->hHttpRequest = WinHttpOpenRequest(RcloneClient::s_hConnect, L"POST", wUrlPath.c_str(), 
+        ctx->hHttpRequest = WinHttpOpenRequest(RcloneClient::s_hConnect, L"POST", wUrlPath.c_str(),
                                                NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
         if (!ctx->hHttpRequest) { delete ctx; return NULL; }
-        
+
         std::wstring headers = L"Authorization: Basic " + Utf8ToWide(RcloneClient::Base64Encode("opus:" + RcloneClient::s_rcPass)) + L"\r\n"
                                L"Transfer-Encoding: chunked\r\n"
                                L"Content-Type: multipart/form-data; boundary=----DOpusRcloneBoundaryXYZ\r\n";
-        
-        BOOL bRes = WinHttpSendRequest(ctx->hHttpRequest, headers.c_str(), -1, 
-                                       WINHTTP_NO_REQUEST_DATA, 0, WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH, 0);
-        if (!bRes) { delete ctx; return NULL; }
+
+        if (!WinHttpSendRequest(ctx->hHttpRequest, headers.c_str(), -1,
+                                WINHTTP_NO_REQUEST_DATA, 0, WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH, 0)) {
+            delete ctx;
+            return NULL;
+        }
 
         std::string utf8FileName = WideToUtf8(fileNameW);
         std::string preamble = "------DOpusRcloneBoundaryXYZ\r\n"
                                "Content-Disposition: form-data; name=\"file\"; filename=\"" + utf8FileName + "\"\r\n"
                                "Content-Type: application/octet-stream\r\n\r\n";
 
-        char chunkHeader[32];
-        DWORD bw;
-        sprintf_s(chunkHeader, "%X\r\n", (DWORD)preamble.length());
-        WinHttpWriteData(ctx->hHttpRequest, chunkHeader, (DWORD)strlen(chunkHeader), &bw);
-        WinHttpWriteData(ctx->hHttpRequest, (LPVOID)preamble.c_str(), (DWORD)preamble.length(), &bw);
-        WinHttpWriteData(ctx->hHttpRequest, "\r\n", 2, &bw);
-
+        if (!WriteHttpChunk(ctx->hHttpRequest, preamble.data(), (DWORD)preamble.size())) {
+            delete ctx;
+            return NULL;
+        }
     } else {
         RcloneFileInfo info;
         if (!RcloneClient::Stat(fs, remote, info)) {
@@ -544,16 +562,13 @@ extern "C" __declspec(dllexport) BOOL VFS_WriteFile(HANDLE hVFSData, LPVFSFUNCDA
     VFS_FILE_CONTEXT* ctx = (VFS_FILE_CONTEXT*)hFile; 
     if (!ctx || !ctx->isWrite || !ctx->hHttpRequest) return FALSE;
     if (dwSize == 0) return TRUE;
-    
-    char chunkHeader[32];
-    sprintf_s(chunkHeader, "%X\r\n", dwSize);
-    
-    DWORD bytesWritten = 0;
-    
-    if (!WinHttpWriteData(ctx->hHttpRequest, chunkHeader, (DWORD)strlen(chunkHeader), &bytesWritten)) return FALSE;
-    if (!WinHttpWriteData(ctx->hHttpRequest, lpData, dwSize, &bytesWritten)) return FALSE;
-    if (!WinHttpWriteData(ctx->hHttpRequest, "\r\n", 2, &bytesWritten)) return FALSE;
 
+    if (!WriteHttpChunk(ctx->hHttpRequest, lpData, dwSize)) {
+        ctx->writeFailed = true;
+        return FALSE;
+    }
+
+    ctx->fileSize += dwSize;
     if (lpdwWriteSize) *lpdwWriteSize = dwSize;
     return TRUE;
 }
@@ -596,38 +611,53 @@ extern "C" __declspec(dllexport) BOOL VFS_GetFileSizeW(HANDLE hVFSData, LPVFSFUN
 extern "C" __declspec(dllexport) void VFS_CloseFile(HANDLE hVFSData, LPVFSFUNCDATA lpFuncData, HANDLE hFile) {
     VFS_FILE_CONTEXT* ctx = (VFS_FILE_CONTEXT*)hFile; 
     if (!ctx) return;
-    
-    if (ctx->isWrite && ctx->hHttpRequest) {
-        DWORD bw;
-        
-        std::string epilogue = "\r\n------DOpusRcloneBoundaryXYZ--\r\n";
-        char chunkHeader[32];
-        sprintf_s(chunkHeader, "%X\r\n", (DWORD)epilogue.length());
-        
-        WinHttpWriteData(ctx->hHttpRequest, chunkHeader, (DWORD)strlen(chunkHeader), &bw);
-        WinHttpWriteData(ctx->hHttpRequest, (LPVOID)epilogue.c_str(), (DWORD)epilogue.length(), &bw);
-        WinHttpWriteData(ctx->hHttpRequest, "\r\n", 2, &bw);
 
-        WinHttpWriteData(ctx->hHttpRequest, "0\r\n\r\n", 5, &bw);
-        
-        if (WinHttpReceiveResponse(ctx->hHttpRequest, NULL)) {
-            DWORD dwSize = 0, dwDownloaded = 0;
-            char buf[8192];
-            do {
-                WinHttpQueryDataAvailable(ctx->hHttpRequest, &dwSize);
-                if (dwSize > 0) {
+    if (ctx->isWrite && ctx->hHttpRequest) {
+        bool uploaded = false;
+        DWORD statusCode = 0;
+        std::string epilogue = "\r\n------DOpusRcloneBoundaryXYZ--\r\n";
+
+        if (!ctx->writeFailed && WriteHttpChunk(ctx->hHttpRequest, epilogue.data(), (DWORD)epilogue.size())) {
+            DWORD bw = 0;
+            if (WinHttpWriteData(ctx->hHttpRequest, "0\r\n\r\n", 5, &bw)
+                && WinHttpReceiveResponse(ctx->hHttpRequest, NULL)) {
+                DWORD statusSize = sizeof(statusCode);
+                WinHttpQueryHeaders(ctx->hHttpRequest,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize,
+                    WINHTTP_NO_HEADER_INDEX);
+
+                DWORD dwSize = 0, dwDownloaded = 0;
+                char buf[8192];
+                do {
+                    if (!WinHttpQueryDataAvailable(ctx->hHttpRequest, &dwSize) || dwSize == 0) break;
                     DWORD bytesToRead = (dwSize > sizeof(buf)) ? sizeof(buf) : dwSize;
-                    WinHttpReadData(ctx->hHttpRequest, buf, bytesToRead, &dwDownloaded);
+                    if (!WinHttpReadData(ctx->hHttpRequest, buf, bytesToRead, &dwDownloaded)) break;
+                } while (dwSize > 0);
+
+                if (statusCode >= 200 && statusCode < 300) {
+                    RcloneClient::InvalidateCache();
+                    RcloneFileInfo info;
+                    uploaded = RcloneClient::Stat(ctx->targetFs, ctx->targetRemote, info)
+                               && !info.isDir && info.size == ctx->fileSize;
                 }
-            } while (dwSize > 0);
-            
-            RcloneClient::InvalidateCache();
+            }
+        }
+
+        if (!uploaded) {
+            SetLastError(ERROR_WRITE_FAULT);
+            HWND hwndParent = NULL;
+            if (hVFSData) hwndParent = ((RCLONE_VFS_DATA*)hVFSData)->hwndMsgWindow;
+            std::wstring message = L"Rclone upload failed";
+            if (statusCode != 0) message += L" (HTTP " + std::to_wstring(statusCode) + L")";
+            message += L":\n" + ctx->targetFs + ctx->targetRemote
+                     + L"\n\nThe remote file was not uploaded or differs from the local file.";
+            MessageBoxW(hwndParent, message.c_str(), L"Rclone VFS", MB_ICONERROR | MB_OK);
         }
     }
-    
-    delete ctx; 
-}
 
+    delete ctx;
+}
 extern "C" __declspec(dllexport) BOOL VFS_DeleteFileW(HANDLE hData, LPVFSFUNCDATA lpFuncData, LPWSTR lpszFile) {
     std::wstring fs, remote; if (!ParseRclonePath(lpszFile, fs, remote)) return FALSE;
     if (RcloneClient::DeleteFile(fs, remote)) {

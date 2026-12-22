@@ -5,6 +5,7 @@
 #include <winhttp.h>
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
 
 struct RcloneFileInfo {
     std::wstring name;

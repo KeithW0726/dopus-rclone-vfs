@@ -1,0 +1,41 @@
+name: Build Windows VFS plugin
+
+on:
+  push:
+    branches: [main, 'fix/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile DOpusRclone.dll
+        shell: cmd
+        run: >
+          cl /nologo /O2 /EHsc /utf-8 /std:c++17 /MT /LD
+          DOpusRclone.cpp RcloneClient.cpp
+          /link /DEF:DOpusRclone.def /OUT:DOpusRclone.dll
+          Winhttp.lib Crypt32.lib User32.lib Shell32.lib Advapi32.lib
+
+      - name: Verify x64 DLL and exports
+        shell: cmd
+        run: |
+          dumpbin /headers DOpusRclone.dll | findstr /i "machine"
+          dumpbin /exports DOpusRclone.dll | findstr /i "VFS_Init VFS_IdentifyW"
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: DOpusRclone-x64
+          path: DOpusRclone.dll
+          if-no-files-found: error

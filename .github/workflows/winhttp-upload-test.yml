@@ -1,0 +1,53 @@
+name: WinHTTP upload test
+
+on:
+  push:
+    branches: [test/winhttp-chunked]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download rclone
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri 'https://downloads.rclone.org/rclone-current-windows-amd64.zip' -OutFile rclone.zip
+          Expand-Archive rclone.zip -DestinationPath rclone-download
+          $exe = Get-ChildItem rclone-download -Recurse -Filter rclone.exe | Select-Object -First 1
+          Copy-Item $exe.FullName .\rclone.exe
+
+      - name: Start rclone rc
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dest -Force | Out-Null
+          $bytes = New-Object byte[] 9570000
+          [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+          [IO.File]::WriteAllBytes("$PWD\test.bin", $bytes)
+          $p = Start-Process -FilePath "$PWD\rclone.exe" -ArgumentList 'rcd','--rc-addr','127.0.0.1:5572','--rc-user','opus','--rc-pass','test' -PassThru
+          $p.Id | Set-Content rclone.pid
+          Start-Sleep -Seconds 3
+
+      - name: Compile test
+        shell: cmd
+        run: cl /nologo /EHsc /std:c++17 /utf-8 tests\winhttp_upload_test.cpp /Fe:test.exe
+
+      - name: Run test
+        shell: cmd
+        run: |
+          test.exe test.bin "%CD%\dest"
+          dir dest
+          if exist "dest\test-upload.bin" (certutil -hashfile "dest\test-upload.bin" SHA256) else (echo FILE_NOT_CREATED)
+
+      - name: Stop rclone
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path rclone.pid) { Stop-Process -Id (Get-Content rclone.pid) -Force -ErrorAction SilentlyContinue }

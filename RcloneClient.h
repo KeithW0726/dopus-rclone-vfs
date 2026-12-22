@@ -5,6 +5,7 @@
 #include <winhttp.h>
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
 
 struct RcloneFileInfo {
     std::wstring name;
@@ -43,6 +44,10 @@ public:
 
     static bool EnsureDaemonStarted();
     static bool IsDaemonRunning();
+    static std::wstring GetCacheDir();
+    static std::wstring GetTempDir();
+    static bool SaveDirs(const std::wstring& cacheDir, const std::wstring& tempDir);
+    static void RestartDaemon();
 
 private:
     static PROCESS_INFORMATION s_processInfo;

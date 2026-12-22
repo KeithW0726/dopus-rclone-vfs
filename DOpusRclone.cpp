@@ -33,7 +33,6 @@ struct VFS_FILE_CONTEXT {
 
     HINTERNET hHttpRequest;
     bool writeFailed;
-    std::vector<char> uploadBuffer;
 
     HANDLE hReadPipe;
     HANDLE hProcess;
@@ -137,51 +136,6 @@ static bool ReadHttpResponse(HINTERNET hRequest, DWORD& statusCode, std::string&
         responseBody.append(buf, bytesRead);
     } while (available > 0);
     return true;
-}
-
-static bool UploadBuffered(VFS_FILE_CONTEXT* ctx, DWORD& statusCode, std::string& responseBody) {
-    if (!ctx || !RcloneClient::s_hConnect) return false;
-
-    std::wstring uploadDir = L"";
-    std::wstring fileNameW = ctx->targetRemote;
-    size_t lastSlash = ctx->targetRemote.find_last_of(L"\\/");
-    if (lastSlash != std::wstring::npos) {
-        uploadDir = ctx->targetRemote.substr(0, lastSlash);
-        fileNameW = ctx->targetRemote.substr(lastSlash + 1);
-    }
-
-    std::string urlPath = "/operations/uploadfile?fs=" + UrlEncode(WideToUtf8(ctx->targetFs))
-                        + "&remote=" + UrlEncode(WideToUtf8(uploadDir));
-    std::wstring wUrlPath = Utf8ToWide(urlPath);
-    HINTERNET hRequest = WinHttpOpenRequest(RcloneClient::s_hConnect, L"POST", wUrlPath.c_str(),
-                                            NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
-    if (!hRequest) return false;
-
-    std::string utf8FileName = WideToUtf8(fileNameW);
-    std::string preamble = "------DOpusRcloneBoundaryXYZ\r\n"
-                           "Content-Disposition: form-data; name=\"file\"; filename=\"" + utf8FileName + "\"\r\n"
-                           "Content-Type: application/octet-stream\r\n\r\n";
-    const char epilogue[] = "\r\n------DOpusRcloneBoundaryXYZ--\r\n";
-
-    unsigned __int64 totalLength = (unsigned __int64)preamble.size()
-                                 + (unsigned __int64)ctx->uploadBuffer.size()
-                                 + (unsigned __int64)(sizeof(epilogue) - 1);
-    std::wstring headers = L"Authorization: Basic " + Utf8ToWide(RcloneClient::Base64Encode("opus:" + RcloneClient::s_rcPass)) + L"\r\n"
-                           L"Content-Type: multipart/form-data; boundary=----DOpusRcloneBoundaryXYZ\r\n";
-
-    bool ok = totalLength <= 0xFFFFFFFFULL
-              && WinHttpSendRequest(hRequest, headers.c_str(), -1,
-                                    WINHTTP_NO_REQUEST_DATA, 0, (DWORD)totalLength, 0);
-    DWORD bytesWritten = 0;
-    if (ok) ok = WinHttpWriteData(hRequest, preamble.data(), (DWORD)preamble.size(), &bytesWritten) != 0;
-    if (ok && !ctx->uploadBuffer.empty()) {
-        ok = WinHttpWriteData(hRequest, ctx->uploadBuffer.data(), (DWORD)ctx->uploadBuffer.size(), &bytesWritten) != 0;
-    }
-    if (ok) ok = WinHttpWriteData(hRequest, const_cast<char*>(epilogue), (DWORD)(sizeof(epilogue) - 1), &bytesWritten) != 0;
-
-    if (ok) ok = ReadHttpResponse(hRequest, statusCode, responseBody);
-    WinHttpCloseHandle(hRequest);
-    return ok;
 }
 
 bool ParseRclonePath(std::wstring fullPath, std::wstring& fs, std::wstring& remote) {
@@ -631,14 +585,6 @@ extern "C" __declspec(dllexport) BOOL VFS_WriteFile(HANDLE hVFSData, LPVFSFUNCDA
     if (!ctx || !ctx->isWrite || !ctx->hHttpRequest) return FALSE;
     if (dwSize == 0) return TRUE;
 
-    try {
-        const char* begin = (const char*)lpData;
-        ctx->uploadBuffer.insert(ctx->uploadBuffer.end(), begin, begin + dwSize);
-    } catch (...) {
-        ctx->writeFailed = true;
-        return FALSE;
-    }
-
     if (!WriteHttpChunk(ctx->hHttpRequest, lpData, dwSize)) {
         ctx->writeFailed = true;
         return FALSE;
@@ -698,27 +644,6 @@ extern "C" __declspec(dllexport) void VFS_CloseFile(HANDLE hVFSData, LPVFSFUNCDA
             DWORD bw = 0;
             if (WinHttpWriteData(ctx->hHttpRequest, "0\r\n\r\n", 5, &bw)
                 && ReadHttpResponse(ctx->hHttpRequest, statusCode, responseBody)) {
-                if (statusCode >= 200 && statusCode < 300) {
-                    RcloneClient::InvalidateCache();
-                    RcloneFileInfo info;
-                    uploaded = RcloneClient::Stat(ctx->targetFs, ctx->targetRemote, info)
-                               && !info.isDir && info.size == ctx->fileSize;
-                }
-            }
-        }
-
-        // Some WebDAV servers reject the chunked upload. Retry from memory with
-        // a known Content-Length so no temporary file is needed.
-        if (!uploaded && !ctx->writeFailed) {
-            if (ctx->hHttpRequest) {
-                WinHttpCloseHandle(ctx->hHttpRequest);
-                ctx->hHttpRequest = NULL;
-            }
-            DWORD retryStatus = 0;
-            std::string retryBody;
-            if (UploadBuffered(ctx, retryStatus, retryBody)) {
-                statusCode = retryStatus;
-                responseBody = retryBody;
                 if (statusCode >= 200 && statusCode < 300) {
                     RcloneClient::InvalidateCache();
                     RcloneFileInfo info;

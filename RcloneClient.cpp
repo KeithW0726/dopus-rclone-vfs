@@ -97,7 +97,7 @@ std::wstring RcloneClient::GetRcloneExePath() {
     return L"rclone.exe";
 }
 
-static std::wstring GetPluginCacheDir() {
+static std::wstring GetPluginDataDir(const wchar_t* subDir) {
     WCHAR base[MAX_PATH] = { 0 };
     std::wstring root;
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
@@ -110,12 +110,12 @@ static std::wstring GetPluginCacheDir() {
     if (root.empty()) return L"";
 
     std::wstring appDir = root + L"\\DOpusRclone";
-    std::wstring cacheDir = appDir + L"\\cache";
+    std::wstring dir = appDir + L"\\" + subDir;
     CreateDirectoryW(appDir.c_str(), NULL);
-    CreateDirectoryW(cacheDir.c_str(), NULL);
-    DWORD attrs = GetFileAttributesW(cacheDir.c_str());
+    CreateDirectoryW(dir.c_str(), NULL);
+    DWORD attrs = GetFileAttributesW(dir.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return L"";
-    return cacheDir;
+    return dir;
 }
 
 bool RcloneClient::StartDaemon() {
@@ -138,8 +138,10 @@ bool RcloneClient::StartDaemon() {
 
     std::wstring exePath = GetRcloneExePath();
     std::wstring cmd = L"\"" + exePath + L"\" rcd --rc-addr 127.0.0.57:8657 --rc-user " + Utf8ToWide(s_rcUser) + L" --rc-pass " + Utf8ToWide(s_rcPass);
-    std::wstring cacheDir = GetPluginCacheDir();
+    std::wstring cacheDir = GetPluginDataDir(L"cache");
+    std::wstring tempDir = GetPluginDataDir(L"temp");
     if (!cacheDir.empty()) cmd += L" --cache-dir \"" + cacheDir + L"\"";
+    if (!tempDir.empty()) cmd += L" --temp-dir \"" + tempDir + L"\"";
     std::vector<wchar_t> cmdBuffer(cmd.begin(), cmd.end());
     cmdBuffer.push_back(L'\0');
 

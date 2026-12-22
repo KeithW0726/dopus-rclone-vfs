@@ -2,9 +2,11 @@
 #include "Utils.h"
 #include "json.hpp"
 #include <wincrypt.h>
+#include <shlobj.h>
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "Crypt32.lib")
+#pragma comment(lib, "Shell32.lib")
 
 using json = nlohmann::json;
 
@@ -97,7 +99,7 @@ std::wstring RcloneClient::GetRcloneExePath() {
     return L"rclone.exe";
 }
 
-static std::wstring GetPluginDataDir(const wchar_t* subDir) {
+static std::wstring GetPluginRootDir() {
     WCHAR base[MAX_PATH] = { 0 };
     std::wstring root;
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
@@ -108,14 +110,79 @@ static std::wstring GetPluginDataDir(const wchar_t* subDir) {
         if (GetTempPathW(MAX_PATH, temp)) root = temp;
     }
     if (root.empty()) return L"";
-
+    while (!root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
     std::wstring appDir = root + L"\\DOpusRclone";
-    std::wstring dir = appDir + L"\\" + subDir;
     CreateDirectoryW(appDir.c_str(), NULL);
-    CreateDirectoryW(dir.c_str(), NULL);
-    DWORD attrs = GetFileAttributesW(dir.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return L"";
-    return dir;
+    return appDir;
+}
+
+static std::wstring ExpandPath(const std::wstring& value) {
+    size_t first = value.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return L"";
+    size_t last = value.find_last_not_of(L" \t\r\n");
+    std::wstring path = value.substr(first, last - first + 1);
+    if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"') {
+        path = path.substr(1, path.size() - 2);
+    }
+    WCHAR expanded[32768] = { 0 };
+    if (ExpandEnvironmentStringsW(path.c_str(), expanded, (DWORD)(sizeof(expanded) / sizeof(expanded[0])))) {
+        return expanded;
+    }
+    return path;
+}
+
+static bool EnsureDirectory(const std::wstring& path) {
+    if (path.empty()) return false;
+    int result = SHCreateDirectoryExW(NULL, path.c_str(), NULL);
+    return result == ERROR_SUCCESS || result == ERROR_ALREADY_EXISTS || result == ERROR_FILE_EXISTS;
+}
+
+static std::wstring GetConfigPath() {
+    std::wstring root = GetPluginRootDir();
+    if (root.empty()) return L"";
+    return root + L"\\config.ini";
+}
+
+static std::wstring ReadConfiguredDir(const wchar_t* key, const wchar_t* defaultName) {
+    std::wstring configPath = GetConfigPath();
+    WCHAR value[32768] = { 0 };
+    if (!configPath.empty()) {
+        GetPrivateProfileStringW(L"RcloneVFS", key, L"", value,
+                                 (DWORD)(sizeof(value) / sizeof(value[0])), configPath.c_str());
+    }
+    std::wstring path = ExpandPath(value);
+    if (!path.empty() && EnsureDirectory(path)) return path;
+
+    std::wstring root = GetPluginRootDir();
+    if (root.empty()) return L"";
+    std::wstring fallback = root + L"\\" + defaultName;
+    return EnsureDirectory(fallback) ? fallback : L"";
+}
+
+std::wstring RcloneClient::GetCacheDir() {
+    return ReadConfiguredDir(L"cache_dir", L"cache");
+}
+
+std::wstring RcloneClient::GetTempDir() {
+    return ReadConfiguredDir(L"temp_dir", L"temp");
+}
+
+bool RcloneClient::SaveDirs(const std::wstring& cacheDir, const std::wstring& tempDir) {
+    std::wstring cache = ExpandPath(cacheDir);
+    std::wstring temp = ExpandPath(tempDir);
+    if (!cache.empty() && !EnsureDirectory(cache)) return false;
+    if (!temp.empty() && !EnsureDirectory(temp)) return false;
+
+    std::wstring configPath = GetConfigPath();
+    if (configPath.empty()) return false;
+    BOOL cacheSaved = WritePrivateProfileStringW(L"RcloneVFS", L"cache_dir", cache.c_str(), configPath.c_str());
+    BOOL tempSaved = WritePrivateProfileStringW(L"RcloneVFS", L"temp_dir", temp.c_str(), configPath.c_str());
+    return cacheSaved && tempSaved;
+}
+
+void RcloneClient::RestartDaemon() {
+    StopDaemon();
+    EnsureDaemonStarted();
 }
 
 bool RcloneClient::StartDaemon() {
@@ -138,8 +205,8 @@ bool RcloneClient::StartDaemon() {
 
     std::wstring exePath = GetRcloneExePath();
     std::wstring cmd = L"\"" + exePath + L"\" rcd --rc-addr 127.0.0.57:8657 --rc-user " + Utf8ToWide(s_rcUser) + L" --rc-pass " + Utf8ToWide(s_rcPass);
-    std::wstring cacheDir = GetPluginDataDir(L"cache");
-    std::wstring tempDir = GetPluginDataDir(L"temp");
+    std::wstring cacheDir = GetCacheDir();
+    std::wstring tempDir = GetTempDir();
     if (!cacheDir.empty()) cmd += L" --cache-dir \"" + cacheDir + L"\"";
     if (!tempDir.empty()) cmd += L" --temp-dir \"" + tempDir + L"\"";
     std::vector<wchar_t> cmdBuffer(cmd.begin(), cmd.end());

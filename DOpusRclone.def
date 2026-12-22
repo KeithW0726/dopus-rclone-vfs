@@ -4,6 +4,7 @@ EXPORTS
     VFS_Uninit
     VFS_Create
     VFS_Destroy
+    VFS_Configure
     VFS_IdentifyW
     VFS_ReadDirectoryW
     VFS_GetFileInformationW

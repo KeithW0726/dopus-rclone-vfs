@@ -5,10 +5,12 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
+#include <shlobj.h>
 
 #pragma comment(lib, "User32.lib")
 #pragma comment(lib, "Shell32.lib")
 #pragma comment(lib, "Advapi32.lib")
+#pragma comment(lib, "Ole32.lib")
 
 #define DOPUS_PLUGIN_HELPER
 #include "headers/vfs plugins.h"
@@ -246,6 +248,178 @@ extern "C" __declspec(dllexport) HANDLE VFS_Create(LPGUID pGUID, HWND hwndMsgWin
 
 extern "C" __declspec(dllexport) void VFS_Destroy(HANDLE hVFSData) {
     if (hVFSData) delete (RCLONE_VFS_DATA*)hVFSData;
+}
+
+enum ConfigControlId {
+    IDC_CACHE_LABEL = 201,
+    IDC_CACHE_EDIT = 202,
+    IDC_CACHE_BROWSE = 203,
+    IDC_TEMP_LABEL = 204,
+    IDC_TEMP_EDIT = 205,
+    IDC_TEMP_BROWSE = 206,
+    IDC_CONFIG_NOTE = 207
+};
+
+struct ConfigureDialogData {
+    std::wstring cacheDir;
+    std::wstring tempDir;
+};
+
+static void AppendBytes(std::vector<BYTE>& buffer, const void* data, size_t size) {
+    const BYTE* p = static_cast<const BYTE*>(data);
+    buffer.insert(buffer.end(), p, p + size);
+}
+
+static void AppendWord(std::vector<BYTE>& buffer, WORD value) {
+    AppendBytes(buffer, &value, sizeof(value));
+}
+
+static void AppendDword(std::vector<BYTE>& buffer, DWORD value) {
+    AppendBytes(buffer, &value, sizeof(value));
+}
+
+static void AppendWideString(std::vector<BYTE>& buffer, const wchar_t* text) {
+    AppendBytes(buffer, text, (wcslen(text) + 1) * sizeof(wchar_t));
+}
+
+static void AlignDword(std::vector<BYTE>& buffer) {
+    while (buffer.size() % 4) buffer.push_back(0);
+}
+
+static void AddDialogControl(std::vector<BYTE>& buffer, DWORD style, DWORD exStyle,
+                             WORD x, WORD y, WORD cx, WORD cy,
+                             WORD id, WORD classAtom, const wchar_t* text) {
+    AlignDword(buffer);
+    AppendDword(buffer, style);
+    AppendDword(buffer, exStyle);
+    AppendWord(buffer, x);
+    AppendWord(buffer, y);
+    AppendWord(buffer, cx);
+    AppendWord(buffer, cy);
+    AppendWord(buffer, id);
+    AppendWord(buffer, 0xFFFF);
+    AppendWord(buffer, classAtom);
+    AppendWideString(buffer, text);
+    AppendWord(buffer, 0);
+}
+
+static std::vector<BYTE> BuildConfigureDialogTemplate() {
+    std::vector<BYTE> buffer;
+
+    AppendDword(buffer, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFONT | DS_CENTER);
+    AppendDword(buffer, 0);
+    AppendWord(buffer, 9);
+    AppendWord(buffer, 0);
+    AppendWord(buffer, 0);
+    AppendWord(buffer, 380);
+    AppendWord(buffer, 150);
+    AppendWord(buffer, 0);
+    AppendWord(buffer, 0);
+    AppendWideString(buffer, L"Rclone VFS Settings");
+    AppendWord(buffer, 9);
+    AppendWideString(buffer, L"Segoe UI");
+
+    const DWORD labelStyle = WS_CHILD | WS_VISIBLE | SS_LEFT;
+    const DWORD editStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL;
+    const DWORD buttonStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON;
+
+    AddDialogControl(buffer, labelStyle, 0, 10, 10, 120, 8, IDC_CACHE_LABEL, 0x0082, L"Cache directory:");
+    AddDialogControl(buffer, editStyle, 0, 10, 22, 270, 13, IDC_CACHE_EDIT, 0x0081, L"");
+    AddDialogControl(buffer, buttonStyle, 0, 288, 21, 50, 14, IDC_CACHE_BROWSE, 0x0080, L"Browse...");
+
+    AddDialogControl(buffer, labelStyle, 0, 10, 44, 120, 8, IDC_TEMP_LABEL, 0x0082, L"Temp directory:");
+    AddDialogControl(buffer, editStyle, 0, 10, 56, 270, 13, IDC_TEMP_EDIT, 0x0081, L"");
+    AddDialogControl(buffer, buttonStyle, 0, 288, 55, 50, 14, IDC_TEMP_BROWSE, 0x0080, L"Browse...");
+
+    AddDialogControl(buffer, labelStyle, 0, 10, 78, 330, 22, IDC_CONFIG_NOTE, 0x0082,
+                     L"These paths are passed to rclone. Leave a field blank to use the default directory under %LOCALAPPDATA%\\DOpusRclone.");
+
+    AddDialogControl(buffer, buttonStyle | BS_DEFPUSHBUTTON, 0, 230, 115, 50, 14, IDOK, 0x0080, L"OK");
+    AddDialogControl(buffer, buttonStyle, 0, 288, 115, 50, 14, IDCANCEL, 0x0080, L"Cancel");
+
+    return buffer;
+}
+
+static std::wstring GetDialogText(HWND hDlg, int id) {
+    HWND hControl = GetDlgItem(hDlg, id);
+    int length = GetWindowTextLengthW(hControl);
+    std::wstring text((size_t)length + 1, L'\0');
+    GetWindowTextW(hControl, text.data(), length + 1);
+    text.resize(wcslen(text.c_str()));
+    return text;
+}
+
+static void BrowseForDirectory(HWND hDlg, int editId) {
+    BROWSEINFOW browse = {};
+    browse.hwndOwner = hDlg;
+    browse.lpszTitle = L"Select directory";
+    browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&browse);
+    if (!pidl) return;
+
+    WCHAR path[MAX_PATH] = { 0 };
+    if (SHGetPathFromIDListW(pidl, path)) {
+        SetDlgItemTextW(hDlg, editId, path);
+    }
+    CoTaskMemFree(pidl);
+}
+
+static INT_PTR CALLBACK ConfigureDialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_INITDIALOG: {
+            ConfigureDialogData* data = reinterpret_cast<ConfigureDialogData*>(lParam);
+            if (data) {
+                SetDlgItemTextW(hDlg, IDC_CACHE_EDIT, data->cacheDir.c_str());
+                SetDlgItemTextW(hDlg, IDC_TEMP_EDIT, data->tempDir.c_str());
+            }
+            return TRUE;
+        }
+        case WM_COMMAND:
+            switch (LOWORD(wParam)) {
+                case IDC_CACHE_BROWSE:
+                    BrowseForDirectory(hDlg, IDC_CACHE_EDIT);
+                    return TRUE;
+                case IDC_TEMP_BROWSE:
+                    BrowseForDirectory(hDlg, IDC_TEMP_EDIT);
+                    return TRUE;
+                case IDOK: {
+                    std::wstring cacheDir = GetDialogText(hDlg, IDC_CACHE_EDIT);
+                    std::wstring tempDir = GetDialogText(hDlg, IDC_TEMP_EDIT);
+                    if (!RcloneClient::SaveDirs(cacheDir, tempDir)) {
+                        MessageBoxW(hDlg, L"Could not create one of the specified directories.",
+                                    L"Rclone VFS", MB_ICONERROR | MB_OK);
+                        return TRUE;
+                    }
+                    EndDialog(hDlg, IDOK);
+                    return TRUE;
+                }
+                case IDCANCEL:
+                    EndDialog(hDlg, IDCANCEL);
+                    return TRUE;
+            }
+            break;
+        case WM_CLOSE:
+            EndDialog(hDlg, IDCANCEL);
+            return TRUE;
+    }
+    return FALSE;
+}
+
+extern "C" __declspec(dllexport) HWND VFS_Configure(HWND hwndParent, HWND hwndNotify, DWORD dwNotifyData) {
+    (void)hwndNotify;
+    (void)dwNotifyData;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    ConfigureDialogData data{ RcloneClient::GetCacheDir(), RcloneClient::GetTempDir() };
+    std::vector<BYTE> dialogTemplate = BuildConfigureDialogTemplate();
+    INT_PTR result = DialogBoxIndirectParamW(GetModuleHandleW(NULL),
+        reinterpret_cast<LPCDLGTEMPLATEW>(dialogTemplate.data()),
+        hwndParent, ConfigureDialogProc, reinterpret_cast<LPARAM>(&data));
+    if (SUCCEEDED(hr)) CoUninitialize();
+
+    if (result == IDOK) {
+        RcloneClient::RestartDaemon();
+    }
+    return (HWND)(result == IDOK);
 }
 
 extern "C" __declspec(dllexport) BOOL VFS_IdentifyW(LPVFSPLUGININFOW lpVFSInfo) {
